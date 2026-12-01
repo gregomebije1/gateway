@@ -86,3 +86,15 @@ CREATE INDEX IF NOT EXISTS idx_outbox_pending
     ON outbox (next_attempt_at, id)
     WHERE status = 'PENDING';
 
+
+-- [Gateway DB]
+BEGIN;
+INSERT INTO inbox (message_id) VALUES (:dep1) ON CONFLICT DO NOTHING;
+-- 0 rows => duplicate call: ROLLBACK and return the stored response
+INSERT INTO payments (id, amount, fee, status) VALUES (:dep1, 10300, 150, 'CAPTURED');
+SELECT enqueue_entry(:e3, 'gateway', 'Wallet funding captured',
+  ARRAY[eline('G100', NULL, 10300, 0), eline('G200', NULL, 0, 10150), eline('G300', NULL, 0, 150)]);
+INSERT INTO outbox (target, path, idempotency_key, body)
+VALUES ('wallet', '/wallet/v1/webhooks/gateway', :msg1,
+        jsonb_build_object('type','charge.captured','charge_id',:dep1));
+COMMIT;

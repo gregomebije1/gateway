@@ -1,212 +1,155 @@
-# Payment Gateway Clearing & Settlement Engine
+# Payment Gateway: Charge, Outbox and Settlement
 
-A backend engineering project focused on the lifecycle of payment processing: **payment state management, fee calculation, signed webhooks, asynchronous notification delivery, and reconciliation**.
+A Spring Boot and PostgreSQL service modelling the **back end of a payment gateway**: it provisions its accounts in an external ledger, accepts charges from a tenant, records each payment idempotently, and hands the follow-up work (an accounting entry for the ledger) to a **transactional outbox** written in the same database transaction. Settlement and payout records are modelled alongside.
 
+> **Status: early work in progress.** The idempotent charge path and the outbox write exist. The charge flow is still scaffolding taken from a design document, with hard-coded placeholder values, and nothing yet dispatches the outbox. This README records what exists today and what is next. It is a portfolio project on a single service and a single PostgreSQL instance; it has no real card-processor integration and no PCI-DSS claims.
 
--  How do you prevent the same idempotency key from creating two payment records? What happens if a webhook is delivered twice?
+## Why it exists
 
+A gateway sits between a client that wants an answer and systems that fail independently. This project focuses on two reliability problems first:
 
-## Problem
+- a client retries a charge after a timeout, so the gateway must not capture it twice;
+- a payment is stored but the message to the next system is lost, so the payment and the message must be written atomically.
 
-Payment processing crosses multiple system boundaries. A payment request may be accepted before a provider confirms the outcome, webhook notifications may be delivered more than once, and a client endpoint may be temporarily unavailable.
+## Progress so far
 
-A reliable gateway therefore needs to distinguish request acceptance from payment completion, handle repeated messages safely, calculate transaction fees consistently, and provide enough information to investigate discrepancies.
+Reconstructed from the commit history and the code:
 
-## System flow
+1. First commit, README drafts and unit tests for payments.
+2. Tenant and user registration; charges API started.
+3. **Transactional outbox implemented** (table, entity, `SKIP LOCKED` claim query, dead-letter status).
+4. Ledger integration: token service, REST client, and an account-setup step that creates the gateway's chart of accounts in the ledger.
+5. Testcontainers tests for the ledger client.
 
-```text
-Client application
-       |
-       | Payment request
-       v
-Payment gateway
-       |
-       | Validate request and idempotency
-       | Record payment state
-       v
-External payment provider
-       |
-       | Provider result / signed webhook
-       v
-Payment gateway
-       |
-       | Validate and process event
-       | Update payment state
-       | Queue client notification
-       v
-Merchant application
+## What works today
 
-Reconciliation compares internal records
-with provider and settlement records.
+Legend: ✅ built · 🟡 in progress (partly built) · 🔲 planned
+
+| Capability | Status | Evidence |
+|---|---|---|
+| REST API: setup, user onboarding, charge, settlement | 🟡 | `PaymentController` under `/api/v1`; charge is the most complete |
+| Charge de-duplication with an inbox table: `INSERT ... ON CONFLICT (tenant_id, message_id) DO NOTHING` | ✅ | `InboxRepository`, `PaymentService.charge` |
+| Replay returns the stored payment | ✅ | `findByTenantIdAndIdempotencyKey` when 0 rows inserted |
+| Unique idempotency keys on payments, payouts and outbox; unique `provider_ref` | ✅ | `V1__init_payment_gateway.sql` |
+| Payment, inbox row and outbox row written in one `@Transactional` method | ✅ | `PaymentService.charge` |
+| Outbox model (`PENDING` / `SENT` / `DEAD_LETTER`), `next_attempt_at` index, `SKIP LOCKED` claim query | ✅ | `Outbox`, `idx_outbox_pending`, `OutboxRepository` |
+| Ledger account provisioning with token refresh on `401` | ✅ | `PaymentService.setup`, `LedgerTokenService`, `LedgerClient` |
+| Ledger client and wallet client configured | ✅ | `HttpClientConfig` |
+| Ledger-client tests on Testcontainers PostgreSQL | ✅ | `LedgerClientTest` (7) |
+| Charge computes ledger lines from the request | 🟡 | currently hard-coded to the design document's example (103.00 / 101.50 / 1.50) |
+| Notification to the wallet after capture | 🟡 | written, then commented out in `charge` |
+| Outbox dispatcher (poller that sends rows) | 🔲 | no `@Scheduled` consumer in this repo yet |
+| Fee calculation | 🔲 | `fee` is taken from the request |
+| Webhook signing or verification | 🔲 | not present |
+| Payment state machine, provider integration, reconciliation | 🔲 | |
+| Redis | 🔲 | dependency and properties present; no code uses it yet |
+
+## Architecture
+
+```mermaid
+flowchart TD
+    T[Tenant / wallet client] -->|POST /gateway/v1/charges| A[Gateway API]
+    A --> DB[(PostgreSQL<br/>payments · payouts · inbox · outbox)]
+    S[setup] -->|create accounts| L[External ledger service]
+    DB -.dispatcher planned.-> L
+    DB -.wallet notification planned.-> W[Wallet webhook]
 ```
 
-## Core engineering areas
+## Charge flow
 
-### 1. Payment lifecycle and state transitions
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant G as Gateway
+    participant DB as PostgreSQL
 
-The design separates the initial payment request from the eventual provider outcome. A payment can begin in a pending state and transition when a verified provider event is processed.
-
-Explicit lifecycle states help prevent a payment from being treated as completed merely because the gateway accepted the initial request.
-
-State transitions should be validated so that duplicate or out-of-order events do not incorrectly move a payment backwards or trigger repeated financial effects.
-
-### 2. Idempotency
-
-Clients and external providers may retry requests when a response is lost or a network call times out.
-
-The project describes idempotency keys associated with payment requests. The intended behaviour is to recognise a repeated request and avoid creating duplicate payment operations.
-
-For a production implementation, the key must be persisted and checked atomically with the associated operation. Concurrent requests using the same key should not be able to create multiple financial effects.
-
-### 3. Signed webhook verification
-
-The design uses HMAC-SHA256 signatures to verify the authenticity and integrity of incoming webhook messages.
-
-A robust verification path should:
-
-- Verify the signature against the exact payload and the provider's signing scheme.
-- Compare signatures safely.
-- Validate the signed timestamp where the provider supports it.
-- Reject invalid or stale messages.
-- Track processed event identifiers to handle duplicate delivery.
-
-A valid signature establishes message authenticity under the relevant secret-management assumptions; it does not, by itself, guarantee that an event has not already been processed.
-
-### 4. Fee calculation
-
-The fee engine models processing fees and the resulting net amount payable to a merchant.
-
-For example, a hypothetical transaction of 10,000 minor units with a 280-unit fee produces:
-
-| Field | Amount |
-|---|---:|
-| Gross amount | 10,000 |
-| Processing fee | 280 |
-| Net amount | 9,720 |
-
-The fee calculation should use integer minor units and explicitly defined fee rules. The repository describes fixed and percentage-based fee components; the applicable formula, rounding policy, and limits should be verified against the implemented code.
-
-### 5. Asynchronous webhook delivery
-
-Client notification delivery is treated as a separate concern from payment processing. The design describes queued notifications, retry attempts with increasing delays, and a dead-letter state for events that exceed the retry limit.
-
-This separation helps isolate temporary client failures from the main payment-processing path.
-
-The delivery model should be treated as **at least once**, not exactly once: a client can receive the same notification more than once, so consumers should be idempotent.
-
-### 6. Reconciliation and auditability
-
-Reconciliation exports allow internal payment records to be compared with provider and bank settlement data.
-
-Useful fields include:
-
-- Payment reference and external provider reference.
-- Gross, fee, and net amounts.
-- Currency and payment status.
-- Relevant timestamps.
-- Settlement or payout status.
-
-The objective is to make discrepancies discoverable and reviewable rather than assuming that an internal success state always matches the external financial outcome.
-
-## API examples
-
-The repository documents endpoints including:
-
-- `POST /api/v1/settlements/webhooks/stripe` — receive provider webhook events.
-- `POST /api/v1/settlements/disbursements` — initiate a payout or disbursement.
-
-Example webhook header:
-
-```http
-X-Signature: t=<timestamp>,v1=<signature>
+    C->>G: POST /api/v1/gateway/v1/charges (tenantId, idempotencyKey, amount, fee)
+    G->>DB: BEGIN
+    G->>DB: INSERT inbox (tenant_id, message_id) ON CONFLICT DO NOTHING
+    alt 0 rows inserted (duplicate)
+        G->>DB: SELECT payment by (tenant_id, idempotency_key)
+        G-->>C: stored payment
+    else new
+        G->>DB: INSERT payment (status CAPTURED)
+        G->>DB: INSERT outbox (ledger entry)
+        G->>DB: COMMIT
+        G-->>C: payment id and status
+    end
+    Note over DB: Dispatcher to deliver the outbox row is the next piece
 ```
 
-These paths and header conventions are examples from the project documentation. Confirm that they match the current controller mappings and provider integration before treating them as a runnable API specification.
+## Design decisions
 
-## Reliability and testing priorities
+| Decision | Alternative rejected | Why |
+|---|---|---|
+| Inbox row as the idempotency guard with `ON CONFLICT DO NOTHING` | Select, then insert | The database arbitrates concurrent duplicates |
+| Return the stored payment on replay | Return an error | A retrying client gets the answer it missed |
+| Payment and outbox rows in one transaction | Call the ledger inline | No state where the payment exists but the message is lost |
+| `SKIP LOCKED` claim query, attempt cap and dead-letter status | Single poller, unlimited retries | Several instances can drain the outbox; poison messages become visible |
+| Tenant-scoped idempotency (`tenant_id`, key) | Global keys | One tenant's keys cannot collide with another's |
+| Gateway provisions its own chart of accounts in the ledger | Manual set-up | Repeatable tenant bootstrap |
 
-The most important cases to test are:
+## API
 
-- Invalid webhook signatures and stale timestamps.
-- Duplicate payment requests with the same idempotency key.
-- Duplicate provider events.
-- Invalid payment state transitions.
-- Fee calculations and rounding boundaries.
-- Failed client webhook delivery and retry behaviour.
-- Reconciliation mismatches between internal and external records.
+Base path `/api/v1`.
 
-Integration tests should verify database transactions and concurrent requests where the relevant implementation exists. A design description alone is not evidence that these failure cases are already covered by automated tests.
+| Endpoint | Purpose |
+|---|---|
+| `GET /setup` | Development bootstrap: creates ledger accounts |
+| `POST /onboarding/user` | Create a user |
+| `POST /gateway/v1/charges` | Create a charge |
+| `POST gateway/settlement` | Settlement (mapping lacks a leading slash; confirm the resolved path) |
 
-## Engineering focus
-
-This project explores backend engineering concerns that matter in payment systems:
-
-- Explicit payment lifecycle modelling.
-- Safe handling of retries and duplicate events.
-- Cryptographic webhook verification.
-- Deterministic fee calculation.
-- Asynchronous processing and failure isolation.
-- Reconciliation and operational audit trails.
-
-## Scope
-
-This is a portfolio engineering project. The README describes the intended processing architecture and examples; implemented provider integrations, Redis-based rate limiting, retry workers, and production PCI-DSS controls should be claimed only where the code and tests substantiate them.
-==========
-
-
-curl -i -X POST http://localhost:8081/api/v1/onboarding/user \
-  -H "Content-Type: application/json" \
+```bash
+curl -X POST http://localhost:8082/api/v1/gateway/v1/charges \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
   -d '{
-    "email": "payment_gateway_tenant@mangital.com",
-    "password": "password",
-    "firstName": "John",
-    "lastName": "Doe"
-  }'
-  
-
-curl -i -X POST "http://localhost:8081/api/v1/onboarding/tenant" \
--H "Content-Type: application/json" \
--d '{
-"tenantId": "payment_gateway_tenant",
-"tenantName": "Mangital ltd",
-"email": "payment_gateway_tenant@mangital.com"
-}'
-
-
-curl -X POST "http://localhost:8081/api/v1/onboarding/login" \
--H "Content-Type: application/json" \
--d '{
-"tenantId": "payment_gateway_tenant",
-"email": "payment_gateway_tenant@mangital.com",
-"password": "password"
-}'
-
-
-    curl -X GET "http://localhost:8082/api/v1/setup" 
-
-
-curl -i -X POST "http://localhost:8082/api/v1/gateway/v1/charges" \
--H "Content-Type: application/json" \
--d '{
-    "tenantId": "15654484-09dd-4a04-9a4d-b6c3bdd8825d",
+    "tenantId": "<tenant-uuid>",
     "idempotencyKey": "d0000000-0000-0000-0000-000000000001",
     "amount": 10000,
-    "fee": 300,
-    "entryId": "f0000000-0000-0000-0000-000000000001",
-    "msg1": "e0000000-0000-0000-0000-000000000001"
-}'
+    "fee": 300
+  }'
+```
 
+Amounts are `long` minor units. <!-- VERIFY: auth on /charges, port, remaining request fields. -->
 
-curl -X POST "http://localhost:8080/api/v1/ledgers/transactions" \
--H "Authorization: Bearer <your-token>" \
--H "Content-Type: application/json" \
--H "Accept: application/json" \
--d '{
-  "description": "Wallet funding captured",
-  "idempotencyKey": "d0000000-0000-0000-0000-000000000002",
-  "lines": [
-    {"accountId": "ad8e2f80-b832-4085-802a-c902559c29a2", "ledgerLineType": "DEBIT",  "debit": 10300, "credit": 0},
-    {"accountId": "10415008-dda3-4d51-96be-65a40e470f7b", "ledgerLineType": "CREDIT", "debit": 0, "credit": 10150},
-    {"accountId": "b5fecbf0-7800-4392-9d84-88ffdd41e575", "ledgerLineType": "CREDIT", "debit": 0, "credit": 150}
-  ]
-}'
+## Work in progress
+
+- **Make the charge flow real.** Build the ledger entry from `request.amount()` and `request.fee()` instead of the hard-coded 10,300 / 10,150 / 150, and generate a fresh ledger idempotency key per charge. The current code reuses one constant key for every charge, so a second charge would hit the unique outbox constraint.
+- **Outbox dispatcher:** a `@Scheduled` poller using the existing `SKIP LOCKED` query, with backoff and the dead-letter path.
+- **Re-enable the wallet notification** (`charge.captured`) as a second outbox row, signed with HMAC.
+- **Tenant handling:** account lookups by name (`findByName`) are not tenant-scoped, and a TODO notes a mismatch between the configured tenant and the request tenant.
+- **Ledger path:** the outbox targets `/api/v1/ledgers/transactions`, but the ledger currently exposes `/api/v1/ledger/entries`.
+
+## Known issues (being tracked)
+
+- Charge amounts, ledger idempotency key and account lines are hard-coded (see above).
+- No dispatcher, so queued messages are not yet sent.
+- `fee` comes from the caller; no server-side fee engine.
+- A replay with a different amount and the same key returns the original payment without flagging the mismatch.
+- No payment state machine; `status` is set directly to `CAPTURED` without a provider call.
+- Endpoint quirks: `gateway/settlement` has no leading slash, the charge path repeats a version prefix, `/setup` is a bootstrap helper.
+- The migration contains several `CREATE TABLE payments` statements (likely alternatives left in the file); clean up before relying on a fresh database.
+- Database and ledger passwords are in `application.properties`.
+
+## Roadmap
+
+1. Real charge flow, per-charge ledger idempotency key, test that two different charges succeed and a repeated one does not duplicate.
+2. Outbox dispatcher, then a fault-injection test (stop the process after commit, restart, message delivered).
+3. Server-side fee engine with a test that `fee + net = gross`.
+4. Request-hash check on replay.
+5. Payment state machine with compare-and-set transitions.
+6. Signed notifications to the wallet; reconciliation against a provider settlement file.
+7. Secrets to environment variables; CI on every push.
+
+## Testing
+
+```bash
+./mvnw test        # Docker required for Testcontainers
+```
+
+Current coverage: seven ledger-client tests and a Spring context-load test. The charge path needs its own tests.
+
+## Related projects
+
+Separate repositories this service integrates with: [double_entry_ledger](https://github.com/gregomebije1/double_entry_ledger) and [wallet-engine](https://github.com/gregomebije1/wallet-engine).
